@@ -44,7 +44,8 @@ CAPACITY_MARKERS = ("out of host capacity", "serviceunavailable", "service unava
                     "internal server error", "capacity", "500")
 FATAL_MARKERS = ("invalidauthentication", "notauthenticated", "authentication was not provided",
                  "notauthorized", "not authorized", "invalidparameter",
-                 "missingparameter", "invalidsshkey", "credentials", "config file", "profile")
+                 "missingparameter", "invalidsshkey", "credentials", "config file", "profile",
+                 "no such option")
 
 
 def log(msg):
@@ -216,7 +217,7 @@ def launch_args(a, compartment_id, availability_domain, subnet_id, image_id):
         "--image-id", image_id,
         "--subnet-id", subnet_id,
         "--display-name", a.display_name,
-        "--ssh-authorised-keys-file", str(a.ssh_key),
+        "--ssh-authorized-keys-file", str(a.ssh_key),
         "--freeform-tags", json.dumps({"created-by": "oracle-vps-script", "purpose": "smok-bot-host"}),
     ]
 
