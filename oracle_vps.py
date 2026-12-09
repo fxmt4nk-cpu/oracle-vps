@@ -82,6 +82,45 @@ def read_profile_tenancy(profile):
     return None
 
 
+def ensure_oci_config_from_env(profile="DEFAULT"):
+    """Materialize ~/.oci/config + API key from env vars when they are missing.
+
+    Lets the script run unattended (e.g. on Railway) with secrets supplied via
+    environment variables (OCI_TENANCY_OCID, OCI_USER_OCID, OCI_FINGERPRINT,
+    OCI_KEY_CONTENT with \n escapes, OCI_REGION) instead of an interactive
+    `oci setup config`. Never overwrites existing files; never prints values.
+    """
+    oci_dir = Path.home() / ".oci"
+    config_path = oci_dir / "config"
+    key_path = oci_dir / "oci_api_key.pem"
+    if config_path.exists() and key_path.exists():
+        return
+    key_content = os.environ.get("OCI_KEY_CONTENT") or ""
+    if key_content and not key_path.exists():
+        oci_dir.mkdir(parents=True, exist_ok=True)
+        key_path.write_text(key_content.replace("\\n", "\n"), encoding="utf-8")
+        try:
+            os.chmod(key_path, 0o600)
+        except OSError:
+            pass
+        log("Wrote OCI API key from OCI_KEY_CONTENT env var (value not printed).")
+    tenancy = os.environ.get("OCI_TENANCY_OCID") or ""
+    user = os.environ.get("OCI_USER_OCID") or ""
+    fingerprint = os.environ.get("OCI_FINGERPRINT") or ""
+    if tenancy and user and fingerprint and not config_path.exists():
+        oci_dir.mkdir(parents=True, exist_ok=True)
+        region = os.environ.get("OCI_REGION") or "ap-hyderabad-1"
+        config_path.write_text(
+            f"[{profile or 'DEFAULT'}]\n"
+            f"user={user}\n"
+            f"fingerprint={fingerprint}\n"
+            f"tenancy={tenancy}\n"
+            f"region={region}\n"
+            f"key_file={key_path}\n",
+            encoding="utf-8")
+        log("Wrote ~/.oci/config from environment variables (values not printed).")
+
+
 def discover_compartment(profile, given):
     if given:
         return given
@@ -242,7 +281,8 @@ def notify(webhook_url, text):
     try:
         payload = json.dumps({"content": text}).encode()
         req = urllib.request.Request(webhook_url, data=payload,
-                                     headers={"Content-Type": "application/json"}, method="POST")
+                                     headers={"Content-Type": "application/json",
+                                              "User-Agent": "SMOK-Hunter/1.0"}, method="POST")
         urllib.request.urlopen(req, timeout=15)
         log("Discord notification sent.")
     except Exception as exc:
@@ -268,14 +308,25 @@ def main():
     p.add_argument("--retry-all", action="store_true", help="Retry even on non-capacity errors (not recommended)")
     p.add_argument("--dry-run", action="store_true", help="Print the planned launch and exit")
     p.add_argument("--webhook-url", default=os.environ.get("DISCORD_WEBHOOK_URL") or None,
-                   help="Discord webhook URL for success notification")
+                   help="Discord webhook URL for success notification (or set DISCORD_WEBHOOK_URL)")
+    p.add_argument("--test-webhook", action="store_true",
+                   help="Send one test message to the webhook URL and exit")
     a = p.parse_args()
 
     if a.ocpus > 2 or a.memory > 12:
         print("WARNING: requested shape exceeds Always Free allowance alone (2 OCPU / 12 GB total "
               "per tenancy). Extra A1 capacity may be deleted after trial — reduce --ocpus/--memory.", flush=True)
 
+    if a.test_webhook:
+        if not a.webhook_url:
+            print("ERROR: no webhook URL. Set DISCORD_WEBHOOK_URL env var or pass --webhook-url.", flush=True)
+            return 1
+        notify(a.webhook_url, "✅ SMOK-BOT hunter test ping — webhook connected. "
+                              "You will get the next message here when the Oracle VM is created.")
+        return 0
+
     profile = a.profile
+    ensure_oci_config_from_env(profile or "DEFAULT")
     compartment_id = discover_compartment(profile, a.compartment_id)
     try:
         domains = first_available_domain(profile, compartment_id, a.availability_domain)

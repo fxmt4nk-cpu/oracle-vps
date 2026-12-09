@@ -28,6 +28,15 @@ Explicit IDs can be passed or put in the environment (`.env.example` lists them)
 
 Defaults: **1 OCPU / 6 GB**, display name `smok-bot-vps` — easily enough for the SMOK-BOT Discord bot.
 
+## Run the hunter on Railway instead of your PC
+
+Creates a 24/7 hunter service so your PC can be off. Secrets live **only** in Railway Variables (never in git):
+
+1. `Dockerfile` note: Railway needs a container image with the OCI CLI — use a **custom Dockerfile** in this repo: `FROM python:3.12-slim`, `RUN pip install oci-cli`, copy `oracle_vps.py`, entrypoint runs it. (Or run the script on any always-on Linux box with `pip install oci-cli`.)
+2. Set variables: `OCI_TENANCY_OCID`, `OCI_USER_OCID`, `OCI_FINGERPRINT`, `OCI_REGION=ap-hyderabad-1`, `OCI_KEY_CONTENT` (PEM with `\n` escapes), `DISCORD_WEBHOOK_URL`.
+3. On startup the script materializes `~/.oci/config` + key from those env vars (`ensure_oci_config_from_env`) — existing files are never overwritten, values are never printed.
+4. Test the webhook anytime: `python oracle_vps.py --test-webhook`
+
 ## After the VM appears
 
 SSH in and deploy SMOK-BOT with Docker Compose:
