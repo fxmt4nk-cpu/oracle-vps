@@ -62,6 +62,8 @@ def run_oci_json(args, profile=None):
     code, out, err = run_oci(args, profile)
     if code != 0:
         raise RuntimeError(f"oci {' '.join(args[:3])} failed ({code}): {(err or out)[:500]}")
+    if not (out or "").strip():
+        return {"data": []}  # OCI CLI prints nothing for some empty filtered lists
     return json.loads(out)
 
 
@@ -104,24 +106,57 @@ def first_available_domain(profile, compartment_id, given):
 def discover_image(profile, compartment_id, given):
     if given:
         return given
+    # NOTE: OCI names the OS "Canonical Ubuntu" (not "Ubuntu") — a plain
+    # --operating-system Ubuntu filter matches nothing and the CLI prints
+    # empty stdout. Try the exact name first, then fall back to a client-side
+    # scan of all images (preferring Ubuntu 24.04 aarch64 for ARM shapes).
+    try:
+        data = run_oci_json(
+            ["compute", "image", "list", "--compartment-id", compartment_id,
+             "--operating-system", "Canonical Ubuntu", "--operating-system-version", "24.04",
+             "--shape", SHAPE], profile)
+        for img in data.get("data", []):
+            if img.get("lifecycle-state") == "AVAILABLE" and img.get("id"):
+                log(f"Image: {img.get('display-name', img['id'])}")
+                return img["id"]
+    except Exception:
+        pass
     data = run_oci_json(
-        ["compute", "image", "list", "--compartment-id", compartment_id,
-         "--operating-system", "Ubuntu", "--operating-system-version", "24.04",
-         "--shape", SHAPE], profile)
-    for img in data.get("data", []):
-        if img.get("lifecycle-state") == "AVAILABLE" and img.get("id"):
-            log(f"Image: {img.get('display-name', img['id'])}")
-            return img["id"]
-    raise SystemExit("ERROR: no available Ubuntu 24.04 image for VM.Standard.A1.Flex. "
-                     "Pass --image-id (see: oci compute image list --compartment-id <id> --shape VM.Standard.A1.Flex)")
+        ["compute", "image", "list", "--compartment-id", compartment_id, "--all"], profile)
+    ubuntu = [i for i in data.get("data", [])
+              if "ubuntu" in (i.get("operating-system") or "").lower()
+              and i.get("lifecycle-state") == "AVAILABLE" and i.get("id")]
+    ubuntu.sort(key=lambda i: i.get("display-name") or "", reverse=True)  # newest first
+
+    def pick(pred):
+        for img in ubuntu:
+            if pred(img):
+                return img
+        return None
+
+    chosen = (pick(lambda i: str(i.get("operating-system-version", "")).startswith("24.04")
+                    and "aarch64" in (i.get("display-name") or "")
+                    and "Minimal" not in (i.get("display-name") or ""))
+              or pick(lambda i: str(i.get("operating-system-version", "")).startswith("24.04")
+                      and "aarch64" in (i.get("display-name") or ""))
+              or pick(lambda i: "aarch64" in (i.get("display-name") or ""))
+              or (ubuntu[0] if ubuntu else None))
+    if chosen:
+        log(f"Image (fallback scan): {chosen.get('display-name', chosen['id'])}")
+        return chosen["id"]
+    raise SystemExit("ERROR: no available Ubuntu image found for VM.Standard.A1.Flex. "
+                     "Pass --image-id (see: oci compute image list --compartment-id <id> --all)")
 
 
 def discover_subnet(profile, compartment_id, availability_domain):
+    # OCI CLI 3.98 dropped --availability-domain on subnet list; filter client-side.
     data = run_oci_json(
-        ["network", "subnet", "list", "--compartment-id", compartment_id,
-         "--availability-domain", availability_domain], profile)
+        ["network", "subnet", "list", "--compartment-id", compartment_id], profile)
     subs = [s for s in data.get("data", []) if s.get("lifecycle-state") == "AVAILABLE"]
-    # Prefer a public subnet (one that allows public IPs), fall back to any.
+    # Prefer subnets in the target AD (or regional subnets, which have no AD),
+    # then public-IP-allowing subnets, then any.
+    subs = [s for s in subs if not s.get("availability-domain")
+            or s.get("availability-domain") == availability_domain]
     subs.sort(key=lambda s: (bool(s.get("prohibit-public-ip-on-vnic")), s.get("display-name", "")))
     if subs:
         log(f"Subnet: {subs[0].get('display-name', subs[0]['id'])}")
@@ -253,13 +288,17 @@ def main():
             subnet_id = auto_create_network(profile, compartment_id, domains[0])
     except RuntimeError as exc:
         print(f"\nOCI discovery failed: {exc}\n")
+        if "NotAuthenticated" not in str(exc):
+            print("This does not look like an authentication error. Fix the failing command/IDs above, "
+                  "then re-run with --dry-run.", flush=True)
+            return 1
         print("Most likely cause: NotAuthenticated — the API key pair in ~/.oci/config does not match "
               "the key registered in the OCI console. Fix:\n"
               "  1) Run `oci setup config` and complete every prompt.\n"
               "  2) Add the generated PUBLIC key (~/.oci/oci_api_key_public.pem) in the console: "
               "profile > My profile > API keys > Add API key.\n"
               "  3) Confirm key_file in ~/.oci/config points at the matching private key.\n"
-              "  4) Test authentication: oci iam user get-me\n"
+              "  4) Test authentication: oci iam region-subscription list\n"
               "Then re-run this script with --dry-run.", flush=True)
         return 1
     if not subnet_id:
