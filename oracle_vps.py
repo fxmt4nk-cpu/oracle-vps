@@ -32,6 +32,7 @@ import configparser
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 import time
@@ -52,10 +53,22 @@ def log(msg):
     print(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}", flush=True)
 
 
+def error_summary(text):
+    """Pull the real OCI error message out of CLI output (skipping warnings)."""
+    m = re.search(r'"message"\s*:\s*"([^"]+)"', text or "")
+    if m:
+        return m.group(1)[:300]
+    m = re.search(r"Error:\s*(.+)", text or "")
+    if m:
+        return " ".join(m.group(1).split())[:300]
+    return " ".join((text or "").split())[-300:]
+
+
 def run_oci(args, profile=None):
     """Run an oci CLI command, return (returncode, stdout, stderr)."""
     cmd = ["oci"] + (["--profile", profile] if profile else []) + args
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    env = {**os.environ, "OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING": "1"}
+    proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
     return proc.returncode, proc.stdout or "", proc.stderr or ""
 
 
@@ -93,6 +106,11 @@ def ensure_oci_config_from_env(profile="DEFAULT"):
     oci_dir = Path.home() / ".oci"
     config_path = oci_dir / "config"
     key_path = oci_dir / "oci_api_key.pem"
+    if config_path.exists():
+        try:
+            os.chmod(config_path, 0o600)  # OCI CLI warns/refuses on world-readable config
+        except OSError:
+            pass
     if config_path.exists() and key_path.exists():
         return
     key_content = os.environ.get("OCI_KEY_CONTENT") or ""
@@ -118,6 +136,10 @@ def ensure_oci_config_from_env(profile="DEFAULT"):
             f"region={region}\n"
             f"key_file={key_path}\n",
             encoding="utf-8")
+        try:
+            os.chmod(config_path, 0o600)
+        except OSError:
+            pass
         log("Wrote ~/.oci/config from environment variables (values not printed).")
 
 
@@ -404,7 +426,7 @@ def main():
         low = text.lower()
         is_capacity = any(m in low for m in CAPACITY_MARKERS)
         is_fatal = (not is_capacity) and any(m in low for m in FATAL_MARKERS)
-        snippet = " ".join(text.split())[:300]
+        snippet = error_summary(text)
         if is_fatal and not a.retry_all:
             log(f"Non-capacity error on attempt {attempt} — aborting (fix config/credentials, or pass --retry-all):\n{snippet}")
             return 1
