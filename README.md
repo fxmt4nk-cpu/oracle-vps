@@ -32,7 +32,7 @@ Defaults: **1 OCPU / 6 GB**, display name `smok-bot-vps` — easily enough for t
 
 Creates a 24/7 hunter service so your PC can be off. Secrets live **only** in Railway Variables (never in git):
 
-1. This repo ships **`Dockerfile.hunter`** (Python + OCI CLI + entrypoint). In the Railway service settings set **Dockerfile Path = `Dockerfile.hunter`** (there is intentionally no root `Dockerfile`, so Railway’s Python auto-detection doesn’t fight it). The entrypoint writes your SSH public key from `OCI_SSH_PUBLIC_KEY`, and the script materializes `~/.oci/config` + API key from the env vars below. (Or run the script on any always-on Linux box with `pip install oci-cli`.)
+1. This repo ships a root **`Dockerfile`** (Python + OCI CLI + entrypoint) which Railway auto-detects — no Dockerfile Path setting needed (Railpack only auto-detects the exact filename `Dockerfile`). The entrypoint writes your SSH public key from `OCI_SSH_PUBLIC_KEY`, and the script materializes `~/.oci/config` + API key from the env vars below. (Or run the script on any always-on Linux box with `pip install oci-cli`.)
 2. Set variables: `OCI_TENANCY_OCID`, `OCI_USER_OCID`, `OCI_FINGERPRINT`, `OCI_REGION=ap-hyderabad-1`, `OCI_KEY_CONTENT` (PEM with `\n` escapes), `OCI_SSH_PUBLIC_KEY` (contents of `~/.ssh/id_ed25519.pub`), `DISCORD_WEBHOOK_URL` (optional). Keep **replicas = 1**; delete the service after the VM is created to stop billing.
 3. On startup the script materializes `~/.oci/config` + key from those env vars (`ensure_oci_config_from_env`) — existing files are never overwritten, values are never printed.
 4. Test the webhook anytime: `python oracle_vps.py --test-webhook`
