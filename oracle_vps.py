@@ -42,7 +42,8 @@ from pathlib import Path
 SHAPE = "VM.Standard.A1.Flex"
 CAPACITY_MARKERS = ("out of host capacity", "serviceunavailable", "service unavailable",
                     "internal server error", "capacity", "500")
-FATAL_MARKERS = ("invalidauthentication", "notauthorized", "not authorized", "invalidparameter",
+FATAL_MARKERS = ("invalidauthentication", "notauthenticated", "authentication was not provided",
+                 "notauthorized", "not authorized", "invalidparameter",
                  "missingparameter", "invalidsshkey", "credentials", "config file", "profile")
 
 
@@ -240,15 +241,27 @@ def main():
 
     profile = a.profile
     compartment_id = discover_compartment(profile, a.compartment_id)
-    domains = first_available_domain(profile, compartment_id, a.availability_domain)
-    if isinstance(domains, str):
-        domains = [domains]
-    image_id = discover_image(profile, compartment_id, a.image_id)
-    subnet_id = a.subnet_id
-    if not subnet_id:
-        subnet_id = discover_subnet(profile, compartment_id, domains[0])
-    if not subnet_id and a.auto_network:
-        subnet_id = auto_create_network(profile, compartment_id, domains[0])
+    try:
+        domains = first_available_domain(profile, compartment_id, a.availability_domain)
+        if isinstance(domains, str):
+            domains = [domains]
+        image_id = discover_image(profile, compartment_id, a.image_id)
+        subnet_id = a.subnet_id
+        if not subnet_id:
+            subnet_id = discover_subnet(profile, compartment_id, domains[0])
+        if not subnet_id and a.auto_network:
+            subnet_id = auto_create_network(profile, compartment_id, domains[0])
+    except RuntimeError as exc:
+        print(f"\nOCI discovery failed: {exc}\n")
+        print("Most likely cause: NotAuthenticated — the API key pair in ~/.oci/config does not match "
+              "the key registered in the OCI console. Fix:\n"
+              "  1) Run `oci setup config` and complete every prompt.\n"
+              "  2) Add the generated PUBLIC key (~/.oci/oci_api_key_public.pem) in the console: "
+              "profile > My profile > API keys > Add API key.\n"
+              "  3) Confirm key_file in ~/.oci/config points at the matching private key.\n"
+              "  4) Test authentication: oci iam user get-me\n"
+              "Then re-run this script with --dry-run.", flush=True)
+        return 1
     if not subnet_id:
         raise SystemExit("ERROR: no subnet available. Pass --subnet-id, or re-run with --auto-network "
                          "to create a minimal public network automatically.")
