@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""
+oracle-vps — automatically grab an Oracle Cloud Always Free ARM VM
+(VM.Standard.A1.Flex) by retrying the launch until capacity frees up.
+
+Why: Always Free A1 shapes are the most capacity-starved VMs in OCI. Manual
+"Create instance" attempts usually fail with "Out of host capacity". This
+script retries politely (default every 60s) until one launch succeeds, then
+stops. It launches at most ONE instance (fixed display name) and first checks
+whether that instance already exists, so re-runs are safe.
+
+Prerequisites (one time):
+  1. Install the OCI CLI:  https://docs.oracle.com/iaas/Content/API/SDKHEAD/create-oci-cli-config.htm
+       Windows:  pip install oci-cli   (or winget install Oracle.OCI)
+       Linux/macOS: bash -c "$(curl -L https://raw.githubusercontent.com/oracle/oci-cli/master/scripts/install/install.sh)"
+  2. Configure credentials:  oci setup config   (creates ~/.oci/config)
+  3. SSH key pair:  ssh-keygen -t ed25519    (uses ~/.ssh/id_ed25519.pub by default)
+
+Usage:
+  python oracle_vps.py --dry-run                      # show what would happen
+  python oracle_vps.py                                # auto-discover IDs, then retry until success
+  python oracle_vps.py --max-hours 12 --interval 45   # give up after 12 hours
+  python oracle_vps.py --auto-network                 # also create VCN/subnet if none is found
+
+Environment overrides: OCI_PROFILE, OCI_COMPARTMENT_ID, OCI_SUBNET_ID,
+OCI_IMAGE_ID, OCI_AVAILABILITY_DOMAIN, OCI_REGION, DISCORD_WEBHOOK_URL.
+Keep total Always Free A1 usage <= 2 OCPU / 12 GB across the whole tenancy.
+"""
+
+import argparse
+import configparser
+import json
+import os
+import random
+import subprocess
+import sys
+import time
+import urllib.request
+from datetime import datetime, timedelta
+from pathlib import Path
+
+SHAPE = "VM.Standard.A1.Flex"
+CAPACITY_MARKERS = ("out of host capacity", "serviceunavailable", "service unavailable",
+                    "internal server error", "capacity", "500")
+FATAL_MARKERS = ("invalidauthentication", "notauthorized", "not authorized", "invalidparameter",
+                 "missingparameter", "invalidsshkey", "credentials", "config file", "profile")
+
+
+def log(msg):
+    print(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}", flush=True)
+
+
+def run_oci(args, profile=None):
+    """Run an oci CLI command, return (returncode, stdout, stderr)."""
+    cmd = ["oci"] + (["--profile", profile] if profile else []) + args
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    return proc.returncode, proc.stdout or "", proc.stderr or ""
+
+
+def run_oci_json(args, profile=None):
+    code, out, err = run_oci(args, profile)
+    if code != 0:
+        raise RuntimeError(f"oci {' '.join(args[:3])} failed ({code}): {(err or out)[:500]}")
+    return json.loads(out)
+
+
+def read_profile_tenancy(profile):
+    """Best-effort: tenancy OCID from ~/.oci/config [DEFAULT]-style profile."""
+    cfg_path = Path.home() / ".oci" / "config"
+    if not cfg_path.exists():
+        return None
+    parser = configparser.RawConfigParser()
+    parser.optionxform = str
+    parser.read(cfg_path, encoding="utf-8")
+    section = profile or "DEFAULT"
+    if parser.has_option(section, "tenancy"):
+        return parser.get(section, "tenancy").strip()
+    return None
+
+
+def discover_compartment(profile, given):
+    if given:
+        return given
+    tenancy = read_profile_tenancy(profile)
+    if tenancy:
+        log(f"Compartment: using tenancy (root) {tenancy}")
+        return tenancy
+    raise SystemExit("ERROR: no compartment ID. Pass --compartment-id or set OCI_COMPARTMENT_ID "
+                     "(or configure tenancy in ~/.oci/config via 'oci setup config').")
+
+
+def first_available_domain(profile, compartment_id, given):
+    if given:
+        return given
+    data = run_oci_json(["iam", "availability-domain", "list", "--compartment-id", compartment_id], profile)
+    names = [d["name"] for d in data.get("data", []) if d.get("name")]
+    if not names:
+        raise SystemExit("ERROR: no availability domains returned. Check OCI credentials/tenancy.")
+    log(f"Availability domains: {names} (will try in order)")
+    return names  # caller handles list
+
+
+def discover_image(profile, compartment_id, given):
+    if given:
+        return given
+    data = run_oci_json(
+        ["compute", "image", "list", "--compartment-id", compartment_id,
+         "--operating-system", "Ubuntu", "--operating-system-version", "24.04",
+         "--shape", SHAPE], profile)
+    for img in data.get("data", []):
+        if img.get("lifecycle-state") == "AVAILABLE" and img.get("id"):
+            log(f"Image: {img.get('display-name', img['id'])}")
+            return img["id"]
+    raise SystemExit("ERROR: no available Ubuntu 24.04 image for VM.Standard.A1.Flex. "
+                     "Pass --image-id (see: oci compute image list --compartment-id <id> --shape VM.Standard.A1.Flex)")
+
+
+def discover_subnet(profile, compartment_id, availability_domain):
+    data = run_oci_json(
+        ["network", "subnet", "list", "--compartment-id", compartment_id,
+         "--availability-domain", availability_domain], profile)
+    subs = [s for s in data.get("data", []) if s.get("lifecycle-state") == "AVAILABLE"]
+    # Prefer a public subnet (one that allows public IPs), fall back to any.
+    subs.sort(key=lambda s: (bool(s.get("prohibit-public-ip-on-vnic")), s.get("display-name", "")))
+    if subs:
+        log(f"Subnet: {subs[0].get('display-name', subs[0]['id'])}")
+        return subs[0]["id"]
+    return None
+
+
+def auto_create_network(profile, compartment_id, availability_domain):
+    """Create a minimal public VCN stack (VCN, IGW, route, security list, subnet)."""
+    log("No subnet found — creating a minimal public network stack (--auto-network)...")
+
+    def created(args):
+        out = run_oci_json(args, profile)
+        return out["data"]["id"]
+
+    vcn = created(["network", "vcn", "create", "--compartment-id", compartment_id,
+                   "--cidr-block", "10.0.0.0/16", "--display-name", "smok-vps-vcn", "--dns-label", "smokvps"])
+    igw = created(["network", "internet-gateway", "create", "--compartment-id", compartment_id,
+                   "--vcn-id", vcn, "--display-name", "smok-vps-igw", "--is-enabled", "true"])
+    rt = created(["network", "route-table", "create", "--compartment-id", compartment_id,
+                  "--vcn-id", vcn, "--display-name", "smok-vps-rt",
+                  "--route-rules", json.dumps([{"cidr-block": "0.0.0.0/0", "network-entity-id": igw}])])
+    sl = created(["network", "security-list", "create", "--compartment-id", compartment_id,
+                  "--vcn-id", vcn, "--display-name", "smok-vps-sl",
+                  "--ingress-security-rules",
+                  json.dumps([{"protocol": "6", "source": "0.0.0.0/0",
+                               "tcp-options": {"destination-port-range": {"min": 22, "max": 22}}}]),
+                  "--egress-security-rules", json.dumps([{"protocol": "all", "destination": "0.0.0.0/0"}])])
+    subnet = created(["network", "subnet", "create", "--compartment-id", compartment_id,
+                      "--vcn-id", vcn, "--cidr-block", "10.0.1.0/24", "--display-name", "smok-vps-subnet",
+                      "--availability-domain", availability_domain, "--route-table-id", rt,
+                      "--security-list-ids", json.dumps([sl]), "--prohibit-public-ip-on-vnic", "false"])
+    log(f"Network ready: subnet {subnet}")
+    return subnet
+
+
+def existing_instance(profile, compartment_id, display_name):
+    try:
+        data = run_oci_json(
+            ["compute", "instance", "list", "--compartment-id", compartment_id,
+             "--display-name", display_name], profile)
+    except Exception:
+        return None
+    for inst in data.get("data", []):
+        if inst.get("lifecycle-state") not in ("TERMINATED", "TERMINATING"):
+            return inst
+    return None
+
+
+def launch_args(a, compartment_id, availability_domain, subnet_id, image_id):
+    return [
+        "compute", "instance", "launch",
+        "--compartment-id", compartment_id,
+        "--availability-domain", availability_domain,
+        "--shape", a.shape,
+        "--shape-config", json.dumps({"ocpus": a.ocpus, "memoryInGBs": a.memory}),
+        "--image-id", image_id,
+        "--subnet-id", subnet_id,
+        "--display-name", a.display_name,
+        "--ssh-authorised-keys-file", str(a.ssh_key),
+        "--freeform-tags", json.dumps({"created-by": "oracle-vps-script", "purpose": "smok-bot-host"}),
+    ]
+
+
+def get_public_ip(profile, compartment_id, instance_id):
+    try:
+        data = run_oci_json(
+            ["network", "vnic", "list", "--compartment-id", compartment_id,
+             "--instance-id", instance_id], profile)
+        for vnic in data.get("data", []):
+            for key in ("public-ip", "publicIp"):
+                if vnic.get(key):
+                    return vnic[key]
+    except Exception:
+        pass
+    return None
+
+
+def notify(webhook_url, text):
+    if not webhook_url:
+        return
+    try:
+        payload = json.dumps({"content": text}).encode()
+        req = urllib.request.Request(webhook_url, data=payload,
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        urllib.request.urlopen(req, timeout=15)
+        log("Discord notification sent.")
+    except Exception as exc:
+        log(f"Discord notification failed (continuing): {exc}")
+
+
+def main():
+    p = argparse.ArgumentParser(description="Retry-loop launcher for an Oracle Always Free A1 VM until capacity opens.")
+    p.add_argument("--profile", default=os.environ.get("OCI_PROFILE") or None, help="OCI CLI profile (default: CLI default)")
+    p.add_argument("--compartment-id", default=os.environ.get("OCI_COMPARTMENT_ID") or None)
+    p.add_argument("--availability-domain", default=os.environ.get("OCI_AVAILABILITY_DOMAIN") or None)
+    p.add_argument("--subnet-id", default=os.environ.get("OCI_SUBNET_ID") or None)
+    p.add_argument("--image-id", default=os.environ.get("OCI_IMAGE_ID") or None)
+    p.add_argument("--shape", default=SHAPE)
+    p.add_argument("--ocpus", type=float, default=1.0, help="OCPU count (Always Free total must stay <= 2)")
+    p.add_argument("--memory", type=float, default=6.0, help="Memory GB (Always Free total must stay <= 12)")
+    p.add_argument("--display-name", default="smok-bot-vps")
+    p.add_argument("--ssh-key", default=str(Path.home() / ".ssh" / "id_ed25519.pub"), help="Path to SSH PUBLIC key (.pub)")
+    p.add_argument("--interval", type=int, default=60, help="Seconds between attempts (default 60, +jitter)")
+    p.add_argument("--max-attempts", type=int, default=0, help="0 = unlimited attempts until success")
+    p.add_argument("--max-hours", type=float, default=0, help="0 = no time limit")
+    p.add_argument("--auto-network", action="store_true", help="Create VCN/subnet automatically if none found")
+    p.add_argument("--retry-all", action="store_true", help="Retry even on non-capacity errors (not recommended)")
+    p.add_argument("--dry-run", action="store_true", help="Print the planned launch and exit")
+    p.add_argument("--webhook-url", default=os.environ.get("DISCORD_WEBHOOK_URL") or None,
+                   help="Discord webhook URL for success notification")
+    a = p.parse_args()
+
+    if a.ocpus > 2 or a.memory > 12:
+        print("WARNING: requested shape exceeds Always Free allowance alone (2 OCPU / 12 GB total "
+              "per tenancy). Extra A1 capacity may be deleted after trial — reduce --ocpus/--memory.", flush=True)
+
+    profile = a.profile
+    compartment_id = discover_compartment(profile, a.compartment_id)
+    domains = first_available_domain(profile, compartment_id, a.availability_domain)
+    if isinstance(domains, str):
+        domains = [domains]
+    image_id = discover_image(profile, compartment_id, a.image_id)
+    subnet_id = a.subnet_id
+    if not subnet_id:
+        subnet_id = discover_subnet(profile, compartment_id, domains[0])
+    if not subnet_id and a.auto_network:
+        subnet_id = auto_create_network(profile, compartment_id, domains[0])
+    if not subnet_id:
+        raise SystemExit("ERROR: no subnet available. Pass --subnet-id, or re-run with --auto-network "
+                         "to create a minimal public network automatically.")
+
+    existing = existing_instance(profile, compartment_id, a.display_name)
+    if existing:
+        log(f"Instance '{a.display_name}' already exists (state={existing.get('lifecycle-state')}, id={existing.get('id')}). Nothing to do.")
+        return 0
+
+    deadline = datetime.now() + timedelta(hours=a.max_hours) if a.max_hours > 0 else None
+    attempt = 0
+    while True:
+        attempt += 1
+        domain = domains[(attempt - 1) % len(domains)]
+        args = launch_args(a, compartment_id, domain, subnet_id, image_id)
+        if a.dry_run:
+            print("\nDRY RUN — would execute:\n  oci " + " ".join(
+                f'"{x}"' if (" " in x or "{" in x) else x for x in args))
+            print(f"\nCompartment: {compartment_id}\nAvailability domain(s): {domains}\nImage: {image_id}\nSubnet: {subnet_id}")
+            return 0
+
+        log(f"Attempt {attempt}: launching '{a.display_name}' ({a.ocpus} OCPU / {a.memory} GB) in {domain}...")
+        code, out, err = run_oci(args, profile)
+        text = (out + "\n" + err)
+        if code == 0:
+            try:
+                inst = json.loads(out)["data"]
+                inst_id = inst.get("id", "")
+            except Exception:
+                inst_id = ""
+            log(f"SUCCESS: instance launched (id={inst_id}). Waiting for a public IP...")
+            ip = None
+            for _ in range(30):
+                ip = get_public_ip(profile, compartment_id, inst_id) if inst_id else None
+                if ip:
+                    break
+                time.sleep(10)
+            log(f"Instance '{a.display_name}' is up! Public IP: {ip or '(check console)'}")
+            log(f"SSH: ssh -i {str(a.ssh_key).replace('.pub', '')} ubuntu@{ip}" if ip else "SSH: see the OCI console for the public IP.")
+            notify(a.webhook_url, f"✅ Oracle VPS ready!\nName: `{a.display_name}`\nPublic IP: `{ip or 'check console'}`\nInstance ID: `{inst_id}`")
+            return 0
+
+        low = text.lower()
+        is_capacity = any(m in low for m in CAPACITY_MARKERS)
+        is_fatal = (not is_capacity) and any(m in low for m in FATAL_MARKERS)
+        snippet = " ".join(text.split())[:300]
+        if is_fatal and not a.retry_all:
+            log(f"Non-capacity error on attempt {attempt} — aborting (fix config/credentials, or pass --retry-all):\n{snippet}")
+            return 1
+        log(f"Attempt {attempt} failed ({'capacity' if is_capacity else 'other'}): {snippet}")
+
+        if a.max_attempts and attempt >= a.max_attempts:
+            log(f"Giving up after {attempt} attempts. Re-run to continue trying.")
+            return 1
+        if deadline and datetime.now() >= deadline:
+            log("Time limit reached. Re-run to continue trying.")
+            return 1
+        wait = a.interval + random.randint(0, 15)
+        log(f"No capacity yet — retrying in {wait}s (Ctrl+C to stop)...")
+        try:
+            time.sleep(wait)
+        except KeyboardInterrupt:
+            log("Stopped by user. No instance was created by this attempt.")
+            return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
