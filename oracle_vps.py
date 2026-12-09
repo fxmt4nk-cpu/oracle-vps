@@ -45,7 +45,7 @@ CAPACITY_MARKERS = ("out of host capacity", "serviceunavailable", "service unava
 FATAL_MARKERS = ("invalidauthentication", "notauthenticated", "authentication was not provided",
                  "notauthorized", "not authorized", "invalidparameter",
                  "missingparameter", "invalidsshkey", "credentials", "config file", "profile",
-                 "no such option")
+                 "no such option", "invalid value for", "no such file or directory")
 
 
 def log(msg):
@@ -326,6 +326,12 @@ def main():
         return 0
 
     profile = a.profile
+    if not a.dry_run and not Path(a.ssh_key).expanduser().exists():
+        print(f"\nERROR: SSH public key file not found: {a.ssh_key}\n"
+              "On Railway: set the OCI_SSH_PUBLIC_KEY variable to the contents of your local "
+              "id_ed25519.pub (the entrypoint writes it to that path), then redeploy.\n"
+              "Locally: generate one with `ssh-keygen -t ed25519` or pass --ssh-key <path-to-.pub>.", flush=True)
+        return 1
     ensure_oci_config_from_env(profile or "DEFAULT")
     compartment_id = discover_compartment(profile, a.compartment_id)
     try:
