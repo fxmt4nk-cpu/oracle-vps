@@ -426,11 +426,12 @@ def main():
         low = text.lower()
         is_capacity = any(m in low for m in CAPACITY_MARKERS)
         is_fatal = (not is_capacity) and any(m in low for m in FATAL_MARKERS)
+        is_throttled = any(m in low for m in ("too many requests", "429", "rate limit", "throttl"))
         snippet = error_summary(text)
         if is_fatal and not a.retry_all:
             log(f"Non-capacity error on attempt {attempt} — aborting (fix config/credentials, or pass --retry-all):\n{snippet}")
             return 1
-        log(f"Attempt {attempt} failed ({'capacity' if is_capacity else 'other'}): {snippet}")
+        log(f"Attempt {attempt} failed ({'capacity' if is_capacity else 'throttled' if is_throttled else 'other'}): {snippet}")
 
         if a.max_attempts and attempt >= a.max_attempts:
             log(f"Giving up after {attempt} attempts. Re-run to continue trying.")
@@ -438,7 +439,9 @@ def main():
         if deadline and datetime.now() >= deadline:
             log("Time limit reached. Re-run to continue trying.")
             return 1
-        wait = a.interval + random.randint(0, 15)
+        # Throttled by the tenant API: back off hard so we don't stay rate-limited.
+        # Plain capacity: keep the normal cadence to catch brief openings.
+        wait = (max(a.interval * 4, 240) if is_throttled else a.interval) + random.randint(0, 15)
         log(f"No capacity yet — retrying in {wait}s (Ctrl+C to stop)...")
         try:
             time.sleep(wait)
