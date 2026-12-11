@@ -68,7 +68,12 @@ def run_oci(args, profile=None):
     """Run an oci CLI command, return (returncode, stdout, stderr)."""
     cmd = ["oci"] + (["--profile", profile] if profile else []) + args
     env = {**os.environ, "OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING": "1"}
-    proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=240)
+    except subprocess.TimeoutExpired:
+        # A hung OCI CLI call must never freeze the hunt forever (seen on Railway:
+        # one launch call never returned and attempts stopped for days).
+        return 124, "", "oci command timed out after 240s"
     return proc.returncode, proc.stdout or "", proc.stderr or ""
 
 
@@ -426,7 +431,7 @@ def main():
         low = text.lower()
         is_capacity = any(m in low for m in CAPACITY_MARKERS)
         is_fatal = (not is_capacity) and any(m in low for m in FATAL_MARKERS)
-        is_throttled = any(m in low for m in ("too many requests", "429", "rate limit", "throttl"))
+        is_throttled = any(m in low for m in ("too many requests", "429", "rate limit", "throttl", "timed out"))
         snippet = error_summary(text)
         if is_fatal and not a.retry_all:
             log(f"Non-capacity error on attempt {attempt} — aborting (fix config/credentials, or pass --retry-all):\n{snippet}")
