@@ -11,4 +11,6 @@ fi
 
 exec python oracle_vps.py \
   --ssh-key "${HOME}/.ssh/id_ed25519.pub" \
-  --interval "${HUNTER_INTERVAL:-60}"
+  --interval "${HUNTER_INTERVAL:-60}" \
+  --ocpus "${HUNTER_OCPUS:-1}" \
+  --memory "${HUNTER_MEMORY:-6}"
